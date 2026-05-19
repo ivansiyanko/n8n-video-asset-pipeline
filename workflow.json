@@ -1,0 +1,378 @@
+{
+  "name": "AI Video Asset Pipeline - Task Board to AI Generators",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "video-asset-request",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.notion.com/v1/databases/{{ $json.body.database_id }}/query",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Notion-Version",
+              "value": "2022-06-28"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "filter",
+              "value": "={{ JSON.stringify({ property: 'Status', select: { equals: $json.body.status_filter || 'Ready for Assets' } }) }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "fetch-notion-tasks",
+      "name": "Fetch Notion Tasks",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const tasks = $input.first().json.results || [];\nconst assetRequests = tasks.map(task => {\n  const props = task.properties;\n  return {\n    taskId: task.id,\n    title: props.Name?.title?.[0]?.plain_text || 'Untitled',\n    assetType: props['Asset Type']?.select?.name || 'b-roll',\n    description: props.Description?.rich_text?.[0]?.plain_text || '',\n    style: props.Style?.select?.name || 'cinematic',\n    duration: props.Duration?.number || 5,\n    aspectRatio: props['Aspect Ratio']?.select?.name || '16:9'\n  };\n});\nreturn assetRequests.map(r => ({ json: r }));"
+      },
+      "id": "parse-tasks",
+      "name": "Parse Task Requirements",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "model": "gpt-4o-mini",
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are an expert AI video prompt engineer. Generate detailed prompts optimized for AI video generation tools like Runway Gen-3, Kling, or Pika."
+            },
+            {
+              "role": "user",
+              "content": "Create an AI video generation prompt for:\n\nTitle: {{ $json.title }}\nType: {{ $json.assetType }}\nDescription: {{ $json.description }}\nStyle: {{ $json.style }}\nDuration: {{ $json.duration }}s\nAspect Ratio: {{ $json.aspectRatio }}\n\nReturn JSON: prompt, negative_prompt, camera_movement, suggested_tool (runway/kling/pika)."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.7,
+          "responseFormat": "json_object"
+        }
+      },
+      "id": "ai-prompt-generator",
+      "name": "AI Prompt Generator",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1.8,
+      "position": [
+        880,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const ai = JSON.parse($input.first().json.message.content);\nconst t = $('Parse Task Requirements').first().json;\nconst tool = ai.suggested_tool || 'runway';\nlet apiUrl, apiBody;\nif (tool === 'runway') { apiUrl = 'https://api.dev.runwayml.com/v1/image_to_video'; apiBody = { promptText: ai.prompt, model: 'gen3a_turbo', duration: t.duration }; }\nelse if (tool === 'kling') { apiUrl = 'https://api.klingai.com/v1/videos/text2video'; apiBody = { prompt: ai.prompt, negative_prompt: ai.negative_prompt, duration: String(t.duration) }; }\nelse { apiUrl = 'https://api.pika.art/v1/generate'; apiBody = { prompt: ai.prompt, style: t.style, duration: t.duration }; }\nreturn [{ json: { taskId: t.taskId, title: t.title, tool, apiUrl, apiBody, prompt: ai.prompt, camera: ai.camera_movement } }];"
+      },
+      "id": "route-to-generator",
+      "name": "Route to AI Generator",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.apiUrl }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer {{ $credentials.videoApiKey }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.apiBody) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "call-video-api",
+      "name": "Call Video Generator API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const r = $input.first().json;\nconst t = $('Route to AI Generator').first().json;\nconst url = r.output?.video_url || r.data?.video_url || r.video_url || '';\nreturn [{ json: { taskId: t.taskId, title: t.title, tool: t.tool, prompt: t.prompt, videoUrl: url, status: url ? 'completed' : 'pending_poll', generationId: r.id || '', generatedAt: new Date().toISOString() }}];"
+      },
+      "id": "process-result",
+      "name": "Process Generation Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.videoUrl }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          }
+        }
+      },
+      "id": "download-video",
+      "name": "Download Video File",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "upload",
+        "driveId": "shared",
+        "folderId": "video-assets"
+      },
+      "id": "upload-to-drive",
+      "name": "Upload to Google Drive",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        1980,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.notion.com/v1/pages/{{ $('Process Generation Result').first().json.taskId }}",
+        "method": "PATCH",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Notion-Version",
+              "value": "2022-06-28"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { Status: { select: { name: 'Asset Ready' } } } }) }}"
+      },
+      "id": "update-notion",
+      "name": "Update Notion Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "channel": "#video-assets",
+        "text": ":movie_camera: *Asset Ready:* {{ $('Route to AI Generator').first().json.title }}\nTool: {{ $('Route to AI Generator').first().json.tool }}"
+      },
+      "id": "slack-notify",
+      "name": "Notify Slack",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        2200,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'success', tool: $('Route to AI Generator').first().json.tool }) }}"
+      },
+      "id": "respond",
+      "name": "Respond",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2420,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Fetch Notion Tasks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Notion Tasks": {
+      "main": [
+        [
+          {
+            "node": "Parse Task Requirements",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Task Requirements": {
+      "main": [
+        [
+          {
+            "node": "AI Prompt Generator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Prompt Generator": {
+      "main": [
+        [
+          {
+            "node": "Route to AI Generator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route to AI Generator": {
+      "main": [
+        [
+          {
+            "node": "Call Video Generator API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call Video Generator API": {
+      "main": [
+        [
+          {
+            "node": "Process Generation Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process Generation Result": {
+      "main": [
+        [
+          {
+            "node": "Download Video File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Video File": {
+      "main": [
+        [
+          {
+            "node": "Upload to Google Drive",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload to Google Drive": {
+      "main": [
+        [
+          {
+            "node": "Update Notion Status",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Notify Slack",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {
+      "name": "ai"
+    },
+    {
+      "name": "video"
+    },
+    {
+      "name": "automation"
+    },
+    {
+      "name": "production"
+    }
+  ]
+}
